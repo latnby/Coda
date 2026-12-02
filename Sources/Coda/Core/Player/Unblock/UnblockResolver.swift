@@ -195,7 +195,7 @@ enum UnblockResolver {
         var errorDescription: String? { "Audio-source lookup timed out" }
     }
 
-    private static func withTimeout<T>(
+    static func withTimeout<T>(
         _ seconds: TimeInterval,
         _ operation: @escaping @Sendable () async throws -> T?
     ) async throws -> T? {

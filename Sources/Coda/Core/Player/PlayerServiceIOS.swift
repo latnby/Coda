@@ -1422,7 +1422,18 @@ final class PlayerService: ObservableObject {
         }
         for source in ordered {
             guard generation == resolveGeneration else { return false }
-            guard let stream = try? await source.resolve(query, quality: quality) else { continue }
+            // Bound each fallback source (4s): this path only runs after the
+            // main resolve and the unblock race both failed, and a hung
+            // platform API here would otherwise stall the swap indefinitely.
+            let resolved: UnblockStream?
+            do {
+                resolved = try await UnblockResolver.withTimeout(4) {
+                    try await source.resolve(query, quality: quality)
+                }
+            } catch {
+                continue
+            }
+            guard let stream = resolved else { continue }
             guard generation == resolveGeneration, let platform = source.id.platform else { return false }
             currentUnblockSourceID = source.id
             unblockSource = "自动换源 · \(platform.name)"
