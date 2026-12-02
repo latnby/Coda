@@ -1344,7 +1344,7 @@ final class PlayerService: ObservableObject {
             isTrial = true
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
         }
-        if data?.freeTrialInfo == nil, let url {
+        if data?.freeTrialInfo == nil {
             await ResolvedPlaybackCache.shared.store(track: track, url: url,
                 servedQuality: data?.resolvedAudioQuality?.rawValue ?? data?.level, unblock: nil)
         }

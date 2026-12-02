@@ -387,8 +387,8 @@ final class VocalRemoverAudioUnit: AUAudioUnit {
     override init(componentDescription: AudioComponentDescription,
                   options: AudioComponentInstantiationOptions = []) throws {
         let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
-        inputBus = AUAudioUnitBus(format: format)
-        outputBus = AUAudioUnitBus(format: format)
+        inputBus = try AUAudioUnitBus(format: format)
+        outputBus = try AUAudioUnitBus(format: format)
         try super.init(componentDescription: componentDescription, options: options)
         inputBusArray = AUAudioUnitBusArray(audioUnit: self, busType: .input, busses: [inputBus])
         outputBusArray = AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: [outputBus])
@@ -401,9 +401,8 @@ final class VocalRemoverAudioUnit: AUAudioUnit {
 
     override func allocateRenderResources() throws {
         try super.allocateRenderResources()
-        if outputBus.format != inputBus.format {
-            outputBus.format = inputBus.format
-        }
+        // AUAudioUnitBus.format 在新 SDK 里是只读的，不能回写；
+        // 渲染参数一律取 inputBus.format（下方 sampleRate/channelCount 均如此）。
         let sampleRate = Float(inputBus.format.sampleRate)
         channelCount = Int(inputBus.format.channelCount)
         // 一阶低通，截止 110 Hz（低音保护分频点，与 MELUNE 默认一致）。
