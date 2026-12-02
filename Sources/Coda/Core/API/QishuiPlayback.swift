@@ -209,38 +209,33 @@ extension QishuiMusicAPI {
         if matching.isEmpty {
             candidates = Array(ordered.reversed())
         } else if verifiesPremium {
-            // Read each uncertain encrypted stream's real tier from its header
-            // first, so only the stream that is actually best is downloaded in full.
-            let checked = await Self.headerVerified(matching, session: session, agent: Self.browserAgent)
+            // 读文件头核档只给 1.5 秒：核不完就按标称档位先下先播，
+            // 不让核档拖住出声（prepare 落盘后仍会本地核档标注）。
+            let checkTask = Task { await Self.headerVerified(matching, session: session, agent: Self.browserAgent) }
+            if let checked = await Self.awaitOptional(checkTask, timeout: 1.5) {
+                candidates = checked.sorted { ($0.potentialRank, $0.bitrate ?? 0, $0.size) > ($1.potentialRank, $1.bitrate ?? 0, $1.size) }
+            } else {
+                checkTask.cancel()
+                candidates = matching
+            }
             try Task.checkCancellation()
-            candidates = checked.sorted { ($0.potentialRank, $0.bitrate ?? 0, $0.size) > ($1.potentialRank, $1.bitrate ?? 0, $1.size) }
         } else {
             candidates = matching
         }
-        var best: PlaybackResource?
-        var aboveLimit: PlaybackResource?
+        // 出声优先：候选已按档位排好序，第一条备好（整文件下载+解密）就立刻播。
+        // 旧版会为了核实档位再整下第二条，一首歌陪跑两三趟全量下载。
         for stream in candidates {
-            if let best, stream.potentialRank < best.rank { break }
             do {
                 let prepared = try await prepare(stream, trackID: trackID)
                 try Task.checkCancellation()
                 guard isCurrentSession(account) else { throw CancellationError() }
-                if !verifiesPremium || matching.isEmpty { return prepared }
-                if let limit, prepared.rank > limit {
-                    if aboveLimit.map({ prepared.rank < $0.rank }) ?? true { aboveLimit = prepared }
-                    continue
-                }
-                if best.map({ ($0.rank, $0.bitrate ?? 0, $0.size) < (prepared.rank, prepared.bitrate ?? 0, prepared.size) }) ?? true {
-                    best = prepared
-                }
-                if prepared.rank >= stream.potentialRank { break }
+                return prepared
             } catch {
                 try Task.checkCancellation()
                 guard isCurrentSession(account) else { throw CancellationError() }
                 lastError = error
             }
         }
-        if let result = best ?? aboveLimit { return result }
         throw lastError
     }
 
@@ -259,6 +254,21 @@ extension QishuiMusicAPI {
         }
     }
 
+    /// 等一个任务最多 `timeout` 秒：先完成给结果，超时或失败给 nil。
+    /// 不取消原任务本身，去留由调用方决定。
+    private static func awaitOptional<T, E: Error>(_ task: Task<T, E>, timeout: TimeInterval) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask { try? await task.value }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(timeout))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
     private func playbackStreams(trackID: String) async throws -> [PlaybackResource] {
         let account = credentials
         let signed = isLoggedIn ? Task {
@@ -266,34 +276,77 @@ extension QishuiMusicAPI {
                 "track_id": trackID, "media_type": "track", "queue_type": "favorite_track_playlist", "scene_name": "library"
             ])
         } : nil
-        defer { signed?.cancel() }
-        let web: Result<[PlaybackResource], Error>
-        var fullDuration = 0
-        do {
-            let body = try await webTrack(trackID)
-            fullDuration = Self.integer(Self.number(Self.track(in: body)["duration"]))
-            web = .success(try await resolveStreams(body, fallbackDuration: fullDuration))
-        } catch { web = .failure(error) }
+        let webTask = Task { try await webTrack(trackID) }
+        defer { signed?.cancel(); webTask.cancel() }
+
+        // 两条路线赛跑，谁先到先用谁。旧版两条都等齐才合并：签名服务是
+        // 三方裸 IP，它一慢（单次签名超时 5 秒），整首歌就陪着等。
+        enum RouteOutcome {
+            case signed([String: Any])
+            case web([String: Any])
+            case failed
+        }
+        let first = await withTaskGroup(of: RouteOutcome?.self) { group in
+            if let signed {
+                group.addTask {
+                    do { return .signed(try await signed.value) } catch { return .failed }
+                }
+            }
+            group.addTask {
+                do { return .web(try await webTask.value) } catch { return .failed }
+            }
+            let outcome = await group.next() ?? nil
+            group.cancelAll()
+            return outcome
+        }
         try Task.checkCancellation()
         guard isCurrentSession(account) else { throw CancellationError() }
-        if let signed {
+
+        switch first {
+        case .signed(let body):
+            // 签名路线先到：会员流已齐，直接用，不再等网页路线。
             do {
-                let body = try await withTaskCancellationHandler {
-                    try await signed.value
-                } onCancel: {
-                    signed.cancel()
-                }
-                try Task.checkCancellation()
-                let streams = try await resolveStreams(body, fallbackDuration: fullDuration)
-                guard isCurrentSession(account) else { throw CancellationError() }
-                return streams + ((try? web.get()) ?? [])
+                return try await resolveStreams(body, fallbackDuration: 0)
             } catch {
                 try Task.checkCancellation()
                 guard isCurrentSession(account) else { throw CancellationError() }
-                if case .failure = web { throw error }
+                let webBody = try await webTask.value
+                let fullDuration = Self.integer(Self.number(Self.track(in: webBody)["duration"]))
+                return try await resolveStreams(webBody, fallbackDuration: fullDuration)
             }
+        case .web(let body):
+            let fullDuration = Self.integer(Self.number(Self.track(in: body)["duration"]))
+            let webStreams = try await resolveStreams(body, fallbackDuration: fullDuration)
+            guard isCurrentSession(account) else { throw CancellationError() }
+            guard let signed else { return webStreams }
+            // 网页流若只是试听片段（时长远短于全曲），必须等签名路线拿完整版；
+            // 是完整版则只给签名路线 1.5 秒宽限，到点先出声。
+            let looksComplete = fullDuration > 0 && webStreams.contains { $0.durationMS >= fullDuration * 8 / 10 }
+            let signedBody: [String: Any]?
+            if looksComplete {
+                signedBody = await Self.awaitOptional(signed, timeout: 1.5)
+            } else {
+                signedBody = try? await signed.value
+            }
+            guard let signedBody else { return webStreams }
+            do {
+                let streams = try await resolveStreams(signedBody, fallbackDuration: fullDuration)
+                guard isCurrentSession(account) else { throw CancellationError() }
+                return streams + webStreams
+            } catch {
+                try Task.checkCancellation()
+                guard isCurrentSession(account) else { throw CancellationError() }
+                return webStreams
+            }
+        case .failed, nil:
+            // 先到的那条败了，等另一条的结果。
+            if let signed, let body = try? await signed.value {
+                return try await resolveStreams(body, fallbackDuration: 0)
+            }
+            let body = try await webTask.value
+            let fullDuration = Self.integer(Self.number(Self.track(in: body)["duration"]))
+            return try await resolveStreams(body, fallbackDuration: fullDuration)
         }
-        return try web.get()
     }
 
     func signedPCPost(path: String, payload: [String: Any]) async throws -> [String: Any] {
@@ -331,7 +384,7 @@ extension QishuiMusicAPI {
             headers["Content-Type"] = "application/json; charset=utf-8"
             headers["X-SS-STUB"] = bytes.md5Hex().uppercased()
         }
-        var sign = URLRequest(url: Self.signerURL, timeoutInterval: 10)
+        var sign = URLRequest(url: Self.signerURL, timeoutInterval: 5)
         sign.httpMethod = "POST"
         sign.setValue("application/json", forHTTPHeaderField: "Content-Type")
         sign.setValue("Bearer " + Self.signerToken, forHTTPHeaderField: "Authorization")
