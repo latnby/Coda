@@ -882,6 +882,8 @@ public struct IOSMainWindow: View {
             }
             .animation(.spring(duration: 0.3), value: toasts.current)
             .animation(.spring(duration: 0.35), value: player.hasCurrentTrack)
+            // 0.5.0 开屏动画：全屏浮层，应用在底下照常加载，只冷启动播一次。
+            .overlay { SplashOverlayView() }
     }
 
     /// The player loads its own artwork; the shared copy serves the ambient background.

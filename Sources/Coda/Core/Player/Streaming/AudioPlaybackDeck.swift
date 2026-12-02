@@ -19,6 +19,23 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private(set) var channelCount: AVAudioChannelCount = 2
     private var player: AudioPlayer?
     private var effectsChain: AudioEffectsChain?
+    // MARK: 音效 0.5.0（过渡/人声/响度）
+    private var currentParameters: AudioEffectsParameters = AudioEffectsStore.shared.parameters
+    private var vocalNode: AVAudioNode?
+    private var vocalNodeAttached = false
+    private var pendingLoudnessGainDB: Float = 0
+    private var fadeInArmed = false
+    private var fadeOutArmed = false
+    private var volumeRampTask: Task<Void, Never>?
+    private var transitionTask: Task<Void, Never>?
+    private let loudnessAccumulator = LoudnessAccumulator()
+    private var loudnessSampleRate: Double = 44100
+    /// 当前歌曲的响度身份（aggregateIdentity），由 PlayerServiceIOS 在 load 前设置。
+    var loudnessKey: String?
+    /// 播放采样测得一首歌的响度时回调（identity, LUFS 近似）。
+    var onLoudnessMeasured: ((String, Double) -> Void)?
+    /// 目录时长（淡出计时用；引擎自身的 exactDuration 不可靠时以它为准）。
+    var transitionReferenceDuration: TimeInterval = 0
     private var loadContinuation: CheckedContinuation<Bool, Never>?
     private var source: URL?
     private var finishedPosition: TimeInterval?
@@ -91,17 +108,38 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
                 secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1),
             outputFormat: format, httpDataSink: httpDataSink)
         self.player = player
-        // 音效链（0.4.0）：挂在库自带的 attach 扩展点上，位于变速节点之后、
+        // 音效链（0.5.0）：挂在库自带的 attach 扩展点上，位于变速节点之后、
         // 主混音之前；参数取设置存储的当前快照，后续变化由 applyEffects 推送。
-        let chain = AudioEffectsChain(parameters: AudioEffectsStore.shared.parameters)
+        let parameters = AudioEffectsStore.shared.parameters
+        currentParameters = parameters
+        let chain = AudioEffectsChain(parameters: parameters)
+        chain.setLoudnessGain(pendingLoudnessGainDB)
         effectsChain = chain
         player.attach(nodes: chain.nodes)
+        // 人声消除节点只在开关打开时才实例化并挂链（进程内 AU，失败则降级无此节点）。
+        if parameters.vocalRemoval, let node = await VocalRemoverNode.makeNode(strength: parameters.vocalStrength) {
+            guard itemID == id, !Task.isCancelled else { return false }
+            vocalNode = node
+            player.attach(node: node)
+            vocalNodeAttached = true
+        }
         channelCount = format?.channelCount ?? 2
         player.volume = 0
         player.delegate = self
         if let sampleSink {
             player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
         }
+        // 逐曲响度：播放采样累积（tap 拷贝，不影响出声），曲终时回报。
+        loudnessAccumulator.reset()
+        loudnessSampleRate = format?.sampleRate ?? 44100
+        if loudnessKey != nil {
+            player.frameFiltering.add(entry: "coda.loudness") { [weak self] buffer, _ in
+                self?.loudnessAccumulator.add(buffer: buffer)
+            }
+        }
+        // 淡入武装：淡入开关开，或上一首是被淡出送走的（淡化的后半段）。
+        fadeInArmed = (parameters.fadeIn || fadeOutArmed) && startAt == 0
+        fadeOutArmed = false
         return await withCheckedContinuation { continuation in
             loadContinuation = continuation
             player.play(url: source)
@@ -133,6 +171,8 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
 
     func seek(to seconds: TimeInterval) {
         guard let player else { initialSeek = max(seconds, 0); return }
+        volumeRampTask?.cancel()
+        volumeRampTask = nil
         isSeeking = true
         finishedPosition = nil
         player.volume = 0
@@ -148,6 +188,13 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
 
     func clear() {
+        reportLoudnessIfNeeded()
+        transitionTask?.cancel()
+        transitionTask = nil
+        volumeRampTask?.cancel()
+        volumeRampTask = nil
+        vocalNode = nil
+        vocalNodeAttached = false
         itemID = nil
         itemIdentifier = nil
         source = nil
@@ -168,9 +215,87 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
 
     /// 音效面板改动参数时，把最新快照推给当前这首歌的链（无链时忽略，
-    /// 下一首 load 时会取到最新快照）。
+    /// 下一首 load 时会取到最新快照）。人声消除开关变化时现场挂/卸节点。
     func applyEffects(_ parameters: AudioEffectsParameters) {
+        currentParameters = parameters
         effectsChain?.apply(parameters)
+        if parameters.vocalRemoval, !vocalNodeAttached, let player {
+            let id = itemID
+            Task { [weak self] in
+                guard let node = await VocalRemoverNode.makeNode(strength: parameters.vocalStrength) else { return }
+                guard let self, self.itemID == id, self.player === player, !self.vocalNodeAttached else { return }
+                self.vocalNode = node
+                player.attach(node: node)
+                self.vocalNodeAttached = true
+            }
+        } else if parameters.vocalRemoval, vocalNodeAttached, let vocalNode {
+            VocalRemoverNode.setStrength(parameters.vocalStrength, on: vocalNode)
+        } else if !parameters.vocalRemoval, vocalNodeAttached, let player, let vocalNode {
+            player.detach(node: vocalNode)
+            vocalNodeAttached = false
+            self.vocalNode = nil
+        }
+        startTransitionWatcherIfNeeded()
+    }
+
+    /// 当前歌曲的逐曲响度增益（load 前由 service 按存档算好；播放中改档位时重推）。
+    func setLoudnessGain(_ db: Float) {
+        pendingLoudnessGainDB = db
+        effectsChain?.setLoudnessGain(db)
+    }
+
+    // MARK: 过渡（淡入/淡出）与响度回报
+
+    private func rampVolume(to target: Float, duration: TimeInterval) {
+        volumeRampTask?.cancel()
+        guard let player else { return }
+        let start = player.volume
+        guard duration > 0.05, abs(start - target) > 0.001 else { player.volume = target; return }
+        volumeRampTask = Task { [weak self] in
+            let steps = max(2, Int(duration / 0.05))
+            for step in 1...steps {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard !Task.isCancelled, let self, let player = self.player else { return }
+                player.volume = start + (target - start) * Float(step) / Float(steps)
+            }
+            if !Task.isCancelled { self?.volumeRampTask = nil }
+        }
+    }
+
+    /// 淡化/律动：盯着当前歌曲的剩余时长，进窗口就把音量压到 0，
+    /// 下一首 load 时由 fadeInArmed 接上淡入（非重叠的压低-抬起近似）。
+    private func startTransitionWatcherIfNeeded() {
+        transitionTask?.cancel()
+        transitionTask = nil
+        let mode = currentParameters.transition
+        guard mode == .fade || mode == .gapless || mode == .rhythm else { return }
+        let fadeDuration = mode.fadeOutDuration
+        transitionTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard let self, self.state == .playing, let player = self.player else { continue }
+                let duration = self.transitionReferenceDuration > 0
+                    ? self.transitionReferenceDuration : (player.exactDuration ?? 0)
+                guard duration > 0 else { continue }
+                let remaining = duration - player.progress
+                if remaining <= fadeDuration, remaining > 0.05 {
+                    self.fadeOutArmed = true
+                    self.rampVolume(to: 0, duration: remaining)
+                    return
+                }
+            }
+        }
+    }
+
+    private func reportLoudnessIfNeeded() {
+        guard let key = loudnessKey,
+              let meanSquare = loudnessAccumulator.meanSquareIfEnough(sampleRate: loudnessSampleRate)
+        else { return }
+        // tap 在主混音之后：信号已被引擎音量与本链响度增益缩放过，按已知量还原。
+        let volume = max(Double(outputVolume), 0.0001)
+        let gainLinear = pow(10.0, Double(effectsChain?.loudnessGainDB ?? 0) / 20.0)
+        let corrected = meanSquare / (volume * volume * gainLinear * gainLinear)
+        onLoudnessMeasured?(key, LoudnessAnalyzer.lufs(fromMeanSquarePerSample: corrected))
     }
 
     private func transition(to newState: AudioPlaybackState) {
@@ -196,7 +321,14 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             let completedSeek = isSeeking
             isSeeking = false
             if !wantsPlayback { player.pause() }
-            player.volume = outputVolume
+            if fadeInArmed {
+                fadeInArmed = false
+                player.volume = 0
+                rampVolume(to: outputVolume, duration: 0.8)
+            } else if volumeRampTask == nil {
+                player.volume = outputVolume
+            }
+            startTransitionWatcherIfNeeded()
             transition(to: wantsPlayback ? .playing : .paused)
             loadContinuation?.resume(returning: true)
             loadContinuation = nil

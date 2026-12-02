@@ -7,6 +7,7 @@ struct LibraryView: View {
     @Environment(\.openDestination) private var openDestination
     @EnvironmentObject private var account: AccountStore
     @State private var showSettings = false
+    @State private var pendingLoginAfterSettings = false
     @State private var showNewPlaylist = false
     @State private var newPlaylistName = ""
     @StateObject private var profileDetail = PanelResource<NeteaseAPI.UserDetailResponse?>(nil)
@@ -50,22 +51,45 @@ struct LibraryView: View {
                 Button {
                     showSettings = true
                 } label: {
-                    Image(systemName: "gearshape")
+                    CachedAsyncImage(url: account.profile?.avatarUrl.flatMap(URL.init(string:))) {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 32, height: 32)
+                    .clipShape(Circle())
                 }
-                .accessibilityLabel("设置")
+                .accessibilityLabel("个人中心与设置")
             }
         }
-        .sheet(isPresented: $showSettings) {
+        .sheet(isPresented: $showSettings, onDismiss: {
+            if pendingLoginAfterSettings {
+                pendingLoginAfterSettings = false
+                showLogin = true
+            }
+        }) {
             NavigationStack {
-                SettingsView()
-                    .navigationTitle("设置")
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") {
-                                showSettings = false
+                if isPhone {
+                    ProfileSettingsView(onRequestLogin: { pendingLoginAfterSettings = true; showSettings = false })
+                        .navigationTitle("个人中心")
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") {
+                                    showSettings = false
+                                }
                             }
                         }
-                    }
+                } else {
+                    SettingsView()
+                        .navigationTitle("设置")
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") {
+                                    showSettings = false
+                                }
+                            }
+                        }
+                }
             }
             .environment(\.openDestination, { destination in
                 showSettings = false
@@ -95,28 +119,6 @@ struct LibraryView: View {
     private var phonePage: some View {
         ProfileDetailPage() {
             if account.provider.supports(.accountSync) { SyncedLoginButtons() }
-            if let profile = account.profile {
-                PlaylistDetailHero(
-                    artworkURL: profile.avatarUrl,
-                    title: profile.nickname,
-                    subtitle: profileSubtitle,
-                    avatarURL: nil,
-                    metadataText: profileMetadata,
-                    circularArtwork: true, showsAvatar: false, artworkScale: 0.5
-                ) {
-                    profileActions
-                }
-            } else {
-                PlaylistDetailHero(artworkURL: nil, title: String(localized: "我的"),
-                                        subtitle: String(localized: "登录\(account.provider.name)"), avatarURL: nil,
-                                        metadataText: String(localized: "同步我喜欢的音乐、歌单与收藏"),
-                                        circularArtwork: true, showsAvatar: false, artworkScale: 0.5) {
-                    VStack(spacing: 16) {
-                        Button("登录\(account.provider.name)") { showLogin = true }
-                        profileActions
-                    }
-                }
-            }
             ListeningReportEntryCard()
             if account.hasAuthCookie {
                 HStack {
@@ -184,13 +186,6 @@ struct LibraryView: View {
             AggregatePlaylistSection()
             PlayerClearanceSpacer()
         }
-    }
-
-    private var profileSubtitle: String {
-        if account.provider.supports(.profileStatistics) {
-            return "Lv.\(profileDetail.value?.level.map(String.init) ?? "—") · 累计听歌 \(profileDetail.value?.listenSongs?.formatted() ?? "—") 首"
-        }
-        return account.provider.name
     }
 
     private var profileMetadata: String {

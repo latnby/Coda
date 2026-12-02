@@ -134,6 +134,8 @@ final class PlayerService: ObservableObject {
     }
     @Published private var trackResolution: (generation: Int, task: Task<Void, Never>)?
     private var qishuiPrefetch: (trackID: String, quality: AudioQuality, task: Task<Void, Never>)?
+    /// 0.5.0 队列预解析：在途的地址解析任务（按歌曲身份去重）。
+    private var urlPreresolutionTasks: [String: Task<Void, Never>] = [:]
     @Published private(set) var isPlaying = false {
         didSet { updateLyricsCursor(at: livePlaybackTime); samplePlaybackReporting() }
     }
@@ -304,12 +306,14 @@ final class PlayerService: ObservableObject {
         volume = UIDevice.current.userInterfaceIdiom == .pad
             ? 1 : (UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8)
         engine.volume = volume
-        // 音效参数变化（面板里开关/换预设/选耳机）实时推给正在播的链。
+        // 音效参数变化（面板里开关/换预设）实时推给正在播的链；响度档位
+        // 变化时重算当前歌曲的逐曲响度增益。
         audioEffectsObservation = AudioEffectsStore.shared.parametersSubject
             .receive(on: DispatchQueue.main)
             .sink { [weak self] parameters in
                 MainActor.assumeIsolated {
                     self?.engine.applyEffects(parameters)
+                    self?.refreshLoudnessGain()
                 }
             }
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
@@ -1251,6 +1255,24 @@ final class PlayerService: ObservableObject {
             return
         }
 
+        // 0.5.0 预解析命中：地址已提前算好（含汽水签名地址），直接起播，
+        // 跳过平台解析、换源竞速与签名。本地下载/音频缓存已在前面优先。
+        if let cached = await ResolvedPlaybackCache.shared.lookup(
+            track: track, minimumQuality: settings.preferredPlaybackQuality) {
+            guard generation == resolveGeneration else { return }
+            servedQuality = cached.servedQuality
+            if let sourceID = cached.unblockSourceID {
+                currentUnblockSourceID = sourceID
+                unblockSource = cached.unblockDisplayName
+                externalQualityTitle = cached.externalQualityTitle
+                externalBitrate = cached.externalBitrate
+                reportingBitrate = cached.externalBitrate.map { $0 / 1000 }
+            }
+            isTrial = false
+            _ = await loadResolvedURL(track, url: cached.url, durationMS: nil, generation: generation, resumeAt: resumeAt)
+            return
+        }
+
         var data: SongURLData?
         var qishuiRefusal: Error?
         do {
@@ -1322,6 +1344,10 @@ final class PlayerService: ObservableObject {
             isTrial = true
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
         }
+        if data?.freeTrialInfo == nil, let url {
+            await ResolvedPlaybackCache.shared.store(track: track, url: url,
+                servedQuality: data?.resolvedAudioQuality?.rawValue ?? data?.level, unblock: nil)
+        }
         _ = await loadResolvedURL(track, url: url, durationMS: data?.time, generation: generation, resumeAt: resumeAt)
     }
 
@@ -1363,6 +1389,9 @@ final class PlayerService: ObservableObject {
             resumeAt: resumeAt
         )
         guard case .loaded = loadResult else { return false }
+        await ResolvedPlaybackCache.shared.store(track: track, url: unblocked.url,
+            servedQuality: unblocked.quality?.rawValue,
+            unblock: (unblocked.id, unblocked.displayName, unblocked.title, unblocked.bitrate))
 
         return true
     }
@@ -1567,6 +1596,18 @@ final class PlayerService: ObservableObject {
         }
         let length = durationMS.map { TimeInterval($0) / 1000 } ?? duration
         let initialPosition = max(0, length > 0.1 ? min(resumeAt, length - 0.1) : resumeAt)
+        // 0.5.0 响度与过渡：把当前歌曲的响度身份与增益交给 deck；本地文件
+        // 顺手测一次响度存档（远程流的响度由 deck 播放采样累积）。
+        engine.loudnessKey = track.aggregateIdentity
+        engine.transitionReferenceDuration = duration
+        engine.setLoudnessGain(TrackLoudnessStore.shared.gainDB(
+            for: track.aggregateIdentity, mode: AudioEffectsStore.shared.levelingMode))
+        engine.onLoudnessMeasured = { identity, lufs in
+            TrackLoudnessStore.shared.store(identity: identity, lufs: lufs)
+        }
+        if asset.url.isFileURL, TrackLoudnessStore.shared.lufs(for: track.aggregateIdentity) == nil {
+            LoudnessAnalyzer.analyze(fileURL: asset.url, identity: track.aggregateIdentity)
+        }
         zzTrace("install start=\(initialPosition) resumeAt=\(resumeAt) file=\(asset.url.isFileURL) ext=\(asset.url.pathExtension)")
         let extendedBuffer = !asset.url.isFileURL
             && ["lossless", "hires", "jyeffect", "sky", "jymaster"].contains(servedQuality ?? "")
@@ -1863,6 +1904,11 @@ final class PlayerService: ObservableObject {
                 Task { _ = try? await QishuiMusicAPI.shared.playback(trackID: trackID, quality: quality) }
             }
         }
+        // 0.5.0: 给后面 2–3 首提前解析播放地址（含汽水签名地址），点歌时
+        // 命中缓存直接起播。失败与试听不入库，不干扰音频预取。
+        for track in nextCandidates().prefix(3).map(\.track) {
+            scheduleURLPreresolution(for: track)
+        }
         // Qishui tracks themselves are not file-prefetched (the warm-up
         // above is their preparation); every other platform's upcoming
         // songs download ahead as usual.
@@ -1899,6 +1945,54 @@ final class PlayerService: ObservableObject {
         qishuiPrefetch = nil
         for task in qishuiExtraWarms { task.cancel() }
         qishuiExtraWarms = []
+    }
+
+    /// 0.5.0 出声提速：提前解析一首歌的播放地址并缓存。走与点歌时相同的
+    /// 解析路径（平台直解 → 换源竞速预取模式），但不加载、不出声。
+    private func scheduleURLPreresolution(for track: Track) {
+        let key = track.aggregateIdentity
+        guard urlPreresolutionTasks[key] == nil else { return }
+        urlPreresolutionTasks[key] = Task { [weak self] in
+            await self?.preresolvePlaybackURL(for: track)
+            self?.urlPreresolutionTasks[key] = nil
+        }
+    }
+
+    private func preresolvePlaybackURL(for track: Track) async {
+        guard networkState.connected else { return }
+        let settings = SettingsManager.shared
+        if await ResolvedPlaybackCache.shared.lookup(
+            track: track, minimumQuality: settings.preferredPlaybackQuality) != nil { return }
+        let provider = MusicProvider(rawValue: track.platformSong?.source.rawValue ?? "netease") ?? .netease
+        var highestSource: SongURLData?
+        if settings.alwaysHighestAudioQuality, networkState.connected, track.platformSong?.source != .qishui {
+            highestSource = try? await NeteaseAPI.playbackPreferredSongURL(id: track.id, provider: provider,
+                quality: settings.preferredPlaybackQuality, alwaysHighest: true)
+        }
+        let data: SongURLData?
+        if let highestSource { data = highestSource } else {
+            data = try? await NeteaseAPI.playbackPreferredSongURL(id: track.id, provider: provider,
+                quality: settings.preferredPlaybackQuality, alwaysHighest: settings.alwaysHighestAudioQuality)
+        }
+        if let data, let urlString = data.url, data.freeTrialInfo == nil, let url = track.playbackURL(urlString) {
+            await ResolvedPlaybackCache.shared.store(track: track, url: url,
+                servedQuality: data.resolvedAudioQuality?.rawValue ?? data.level, unblock: nil)
+            return
+        }
+        let resolution = await UnblockResolver.resolve(
+            track, quality: settings.preferredPlaybackQuality, purpose: .prefetch)
+        if let source = resolution.source {
+            await ResolvedPlaybackCache.shared.store(track: track, url: source.url,
+                servedQuality: source.quality?.rawValue,
+                unblock: (source.id, source.displayName, source.title, source.bitrate))
+        }
+    }
+
+    /// 响度档位变化时，按当前歌曲的存档响度重算增益并推给链路。
+    private func refreshLoudnessGain() {
+        guard let track = currentTrack else { return }
+        engine.setLoudnessGain(TrackLoudnessStore.shared.gainDB(
+            for: track.aggregateIdentity, mode: AudioEffectsStore.shared.levelingMode))
     }
 
     /// A downloaded copy of the track. Online it must match the chosen quality
