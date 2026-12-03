@@ -1611,6 +1611,13 @@ struct NowPlayingTrackMoreMenu: View {
         } label: {
             Label("添加到聚合歌单", systemImage: "text.badge.plus")
         }
+        #if os(iOS)
+        Button {
+            SaveCover.save(track: track)
+        } label: {
+            Label("保存封面", systemImage: "square.and.arrow.down")
+        }
+        #endif
         Divider()
         if let url = track.musicShareURL {
             ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") }
@@ -1657,6 +1664,13 @@ struct NowPlayingTrackMoreMenu: View {
         } label: {
             Label("添加到聚合歌单", systemImage: "text.badge.plus")
         }
+        #if os(iOS)
+        Button {
+            SaveCover.save(track: track)
+        } label: {
+            Label("保存封面", systemImage: "square.and.arrow.down")
+        }
+        #endif
         TrackDownloadActions(track: track, showsIcons: true)
     }
 

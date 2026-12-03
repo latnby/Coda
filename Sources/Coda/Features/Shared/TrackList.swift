@@ -503,6 +503,11 @@ struct TrackRow: View {
         Button("添加到聚合歌单") {
             aggregateAddTrack = track
         }
+        #if os(iOS)
+        Button("保存封面") {
+            SaveCover.save(track: track)
+        }
+        #endif
         if let onDeleteFromCloud {
             Button("从云盘中删除", role: .destructive) { onDeleteFromCloud(track) }
         }
