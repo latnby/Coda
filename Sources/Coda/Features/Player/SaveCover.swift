@@ -9,10 +9,10 @@ import UIKit
 enum SaveCover {
     static func save(track: Track) {
         guard let picUrl = track.album.picUrl, let url = URL(string: picUrl) else {
-            ToastCenter.shared.show("这首歌没有封面")
+            Task { @MainActor in ToastCenter.shared.show("这首歌没有封面") }
             return
         }
-        Task {
+        Task { @MainActor in
             var saved = false
             if let (data, response) = try? await URLSession.shared.data(from: url),
                (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty {
@@ -30,7 +30,7 @@ enum SaveCover {
     private static func store(_ data: Data) async -> Bool {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
-            ToastCenter.shared.show("没有相册权限，去系统设置里允许一下")
+            await MainActor.run { ToastCenter.shared.show("没有相册权限，去系统设置里允许一下") }
             return false
         }
         do {
