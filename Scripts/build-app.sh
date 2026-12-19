@@ -121,7 +121,9 @@ if [ -d "$ICON_SOURCE" ]; then
       cp -R "$ROOT/ios/CodaIOS/Assets.xcassets/$asset.imageset" "$SHARED_ASSETS/"
     fi
   done
-  xcrun actool "$ICON_SOURCE" "$SHARED_ASSETS" \
+  # Icon Composer (.icon) needs Xcode 26's actool; on older Xcode fall back
+  # to compiling the shared glyphs only and shipping a classic .icns icon.
+  if ! xcrun actool "$ICON_SOURCE" "$SHARED_ASSETS" \
     --compile "$APP_BUNDLE/Contents/Resources" \
     --notices --warnings --errors \
     --output-partial-info-plist "$BUILD_DIR/icon-partial.plist" \
@@ -130,10 +132,19 @@ if [ -d "$ICON_SOURCE" ]; then
     --development-region zh-Hans \
     --target-device mac \
     --minimum-deployment-target 15.0 \
-    --platform macosx >/dev/null
-  if [ ! -f "$APP_BUNDLE/Contents/Resources/Assets.car" ]; then
-    echo "ERROR: actool did not produce Assets.car" >&2
-    exit 1
+    --platform macosx >/dev/null 2>&1 \
+    || [ ! -f "$APP_BUNDLE/Contents/Resources/Assets.car" ]; then
+    echo "actool cannot compile AppIcon.icon here; using .icns fallback"
+    ICON_FALLBACK=1
+    xcrun actool "$SHARED_ASSETS" \
+      --compile "$APP_BUNDLE/Contents/Resources" \
+      --notices --warnings --errors \
+      --output-partial-info-plist "$BUILD_DIR/icon-partial.plist" \
+      --enable-on-demand-resources NO \
+      --development-region zh-Hans \
+      --target-device mac \
+      --minimum-deployment-target 15.0 \
+      --platform macosx >/dev/null || true
   fi
 fi
 
@@ -195,6 +206,21 @@ fi
 if [ -z "$SPARKLE_PUBLIC_ED_KEY" ]; then
   /usr/libexec/PlistBuddy -c 'Delete :SUFeedURL' "$APP_BUNDLE/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c 'Delete :SUPublicEDKey' "$APP_BUNDLE/Contents/Info.plist"
+fi
+if [ "${ICON_FALLBACK:-0}" = 1 ] && [ -f "$ROOT/ios/CodaIOS/Assets.xcassets/AppIcon.appiconset/AppIcon.png" ]; then
+  ICONSET="$BUILD_DIR/AppIcon.iconset"
+  mkdir -p "$ICONSET"
+  for size in 16 32 64 128 256 512; do
+    sips -z $size $size "$ROOT/ios/CodaIOS/Assets.xcassets/AppIcon.appiconset/AppIcon.png" \
+      --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+    sips -z $((size*2)) $((size*2)) "$ROOT/ios/CodaIOS/Assets.xcassets/AppIcon.appiconset/AppIcon.png" \
+      --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+  /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon.icns' \
+    "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || \
+  /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile AppIcon.icns' \
+    "$APP_BUNDLE/Contents/Info.plist"
 fi
 # Include attribution and license texts in distributed bundles.
 cp "$ROOT/LICENSE" "$ROOT/COPYING" "$APP_BUNDLE/Contents/Resources/"
