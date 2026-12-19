@@ -1,0 +1,42 @@
+name: Build Mac app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-mac:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build number = commit count
+
+      - name: Build app (universal, ad-hoc signed)
+        run: |
+          VERSION="0.5.3"
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          MARKETING_VERSION="$VERSION" BUILD_NUMBER="$BUILD_NUMBER" \
+            ARCHES="arm64 x86_64" \
+            Scripts/build-app.sh release
+          source Scripts/app-identity.sh
+          APP=".build/app/$APP_NAME.app"
+          # Ad-hoc sign every nested component so the bundle verifies and
+          # runs on Apple silicon (no Developer ID / notarization).
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+          echo "Architectures: $(lipo -archs "$APP/Contents/MacOS/$APP_NAME")"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist"
+          mkdir -p dist
+          ditto -c -k --keepParent "$APP" "dist/DragonMusic-Mac-$VERSION.zip"
+          ls -la dist/
+
+      - name: Upload Mac app
+        uses: actions/upload-artifact@v4
+        with:
+          name: DragonMusic-Mac
+          path: dist/*.zip
