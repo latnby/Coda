@@ -98,6 +98,8 @@ enum SidebarItem: Hashable {
     case collections
     case cloud
     case playlist(Int)
+    case aggregatePlaylists
+    case aggregatePlaylist(UUID)
 }
 
 enum Destination: Hashable {

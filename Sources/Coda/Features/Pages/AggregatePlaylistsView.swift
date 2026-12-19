@@ -76,6 +76,25 @@ struct AggregatePlaylistSection: View {
     }
 }
 
+// MARK: - List page (Mac sidebar root)
+
+/// Full-page home for aggregate playlists, reached from the Mac sidebar.
+/// Reuses the library shelf, so create / import / open behave exactly as
+/// they do at the bottom of the phone library page.
+struct AggregatePlaylistsListView: View {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                AggregatePlaylistSection()
+                PlayerClearanceSpacer()
+            }
+            .padding(.top, 24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .navigationTitle("聚合歌单")
+    }
+}
+
 // MARK: - Detail
 
 /// The aggregate detail page wears the ordinary playlist page's shell —

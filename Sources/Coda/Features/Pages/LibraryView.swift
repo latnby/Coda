@@ -357,6 +357,19 @@ struct LibraryView: View {
                 }
             }
 
+            #if os(macOS)
+            // Aggregate playlists live at the bottom of the phone library
+            // page; the compact Mac window shows this layout instead, so
+            // the shelf rides along here too.
+            Section {
+                AggregatePlaylistSection()
+                    .padding(.vertical, 8)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            }
+            #endif
+
             Section {
                 PlayerClearanceSpacer()
                     .listRowBackground(Color.clear)

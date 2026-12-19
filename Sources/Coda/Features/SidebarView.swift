@@ -14,6 +14,9 @@ struct SidebarView: View {
 
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var accountManager = MusicAccountManager.shared
+    #if os(macOS)
+    @ObservedObject private var aggregateStore = AggregatePlaylistStore.shared
+    #endif
     @ScaledMetric(relativeTo: .headline) private var identityTextSize: CGFloat = 14
     @ScaledMetric(relativeTo: .title2) private var sectionTextSize: CGFloat = 20
     @State private var showNewPlaylist = false
@@ -101,6 +104,20 @@ struct SidebarView: View {
                     .modifier(PlaylistEditAnimation(ids: account.subscribedPlaylists.map(\.id), owner: libraryOwner))
                 }
             }
+
+            #if os(macOS)
+            // The phone keeps aggregate playlists at the bottom of the
+            // library page; the Mac sidebar is that page's counterpart.
+            // Shown signed in or not — they belong to no platform account.
+            SidebarSection {
+                ForEach(aggregateStore.playlists) { playlist in
+                    aggregatePlaylistRow(playlist)
+                }
+                row(.aggregatePlaylists, title: "新建 / 导入", icon: "plus.circle")
+            } header: {
+                sectionTitle("聚合歌单")
+            }
+            #endif
         }
     }
 
@@ -439,6 +456,39 @@ struct SidebarView: View {
             }
         }
     }
+
+    #if os(macOS)
+    private func aggregatePlaylistRow(_ playlist: AggregatePlaylist) -> some View {
+        let iconSize: CGFloat = 24
+        return SidebarRow(title: Text(playlist.name), iconSize: iconSize,
+                          isSelected: selection == .aggregatePlaylist(playlist.id),
+                          highlight: selectionHighlight) {
+            selection = .aggregatePlaylist(playlist.id)
+        } icon: {
+            CachedAsyncImage(url: playlist.coverURLString?.resizedImageURL(64), animated: false) {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(Theme.accent)
+            }
+            .frame(width: iconSize, height: iconSize)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .contextMenu {
+            Button("播放") {
+                if let first = playlist.tracks.first {
+                    PlayerService.shared.play(tracks: playlist.tracks, source: .none, startAt: first)
+                }
+            }
+            .disabled(playlist.tracks.isEmpty)
+            Divider()
+            Button("删除歌单", role: .destructive) {
+                if selection == .aggregatePlaylist(playlist.id) { selection = .aggregatePlaylists }
+                aggregateStore.delete(id: playlist.id)
+            }
+        }
+    }
+    #endif
 
     private func playPlaylist(_ detail: NeteaseAPI.PlaylistDetailResponse) async {
         var tracks = detail.playlist.tracks

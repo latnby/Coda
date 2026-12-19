@@ -966,6 +966,11 @@ struct SidebarDestinationView: View {
         case .playlist(let id):
             PlaylistDetailView(playlistID: id, onDeleted: onPlaylistDeleted)
                 .id(id)
+        case .aggregatePlaylists:
+            AggregatePlaylistsListView()
+        case .aggregatePlaylist(let id):
+            AggregatePlaylistDetailView(playlistID: id)
+                .id(id)
         }
     }
 
