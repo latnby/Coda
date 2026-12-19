@@ -40,7 +40,9 @@ struct SwipeMusicView: View {
                 loginPrompt
             }
         }
+        #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
+        #endif
         .onPreferenceChange(SwipeCategoryBarBottomKey.self) { categoryBarBottom = $0 }
         .task(id: feedKey) {
             await model.start(provider: account.provider, scope: feedKey)

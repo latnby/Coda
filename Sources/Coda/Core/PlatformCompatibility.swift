@@ -131,3 +131,23 @@ extension View {
         }
     }
 }
+
+extension ToolbarItemPlacement {
+    /// `.topBarTrailing` / `.topBarLeading` do not exist on macOS; map them
+    /// to the closest Mac toolbar placements so shared sheets compile.
+    static var platformTopBarTrailing: ToolbarItemPlacement {
+        #if os(iOS)
+        return .topBarTrailing
+        #else
+        return .primaryAction
+        #endif
+    }
+
+    static var platformTopBarLeading: ToolbarItemPlacement {
+        #if os(iOS)
+        return .topBarLeading
+        #else
+        return .navigation
+        #endif
+    }
+}

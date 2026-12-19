@@ -110,9 +110,11 @@ struct ListeningReportView: View {
             .padding(16)
         }
         .navigationTitle("听歌洞察")
+        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItem(placement: .platformTopBarLeading) {
                 Button("关闭") { dismiss() }
             }
         }

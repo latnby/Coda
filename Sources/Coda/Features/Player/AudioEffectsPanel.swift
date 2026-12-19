@@ -23,7 +23,9 @@ struct AudioEffectsPanel: View {
                 .padding(20)
             }
             .navigationTitle("音效")
+            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }

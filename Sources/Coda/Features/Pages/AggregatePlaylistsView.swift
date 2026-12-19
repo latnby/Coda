@@ -187,7 +187,9 @@ struct AggregatePlaylistDetailView: View {
         }
         .modifier(DetailArtworkBackground(artworkURL: playlist.coverURLString))
         .musicLibraryNavigationTitle(playlist.name, enabled: true)
+        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
     }
 
     private var moreMenu: some View {
@@ -297,9 +299,11 @@ struct AggregateAddSheet: View {
                 }
             }
             .navigationTitle("添加到聚合歌单")
+            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .platformTopBarTrailing) {
                     Button("取消") { dismiss() }
                 }
             }
@@ -394,9 +398,11 @@ struct AggregateImportSheet: View {
                 }
             }
             .navigationTitle("导入平台歌单")
+            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .platformTopBarTrailing) {
                     Button("取消") { dismiss() }
                 }
             }
@@ -434,7 +440,9 @@ struct AggregateReorderSheet: View {
 
     @ObservedObject private var store = AggregatePlaylistStore.shared
     @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
     @State private var editMode: EditMode = .active
+    #endif
 
     private var playlist: AggregatePlaylist? { store.playlist(id: playlistID) }
 
@@ -478,10 +486,14 @@ struct AggregateReorderSheet: View {
                 }
             }
             .navigationTitle("调整顺序")
+            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
+            #if os(iOS)
             .environment(\.editMode, $editMode)
+            #endif
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .platformTopBarTrailing) {
                     Button("完成") { dismiss() }
                 }
             }
